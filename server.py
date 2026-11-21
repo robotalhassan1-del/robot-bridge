@@ -358,7 +358,7 @@ async def robot_ws(request: web.Request):
 
     mic_q: asyncio.Queue = asyncio.Queue(maxsize=200)   # PCM 16k chunks robot -> Gemini
     out_q: asyncio.Queue = asyncio.Queue()              # opus frames Gemini -> robot, None = end of turn
-    state = {"speaking": False, "alive": True, "closing": False, "bye_heard": False}
+    state = {"speaking": False, "alive": True, "closing": False, "bye_heard": False, "last_rx": time.monotonic()}
 
     async def close_after_speech(delay=0.0):
         """Wait until the goodbye has been played, then close the connection (robot goes idle)."""
@@ -651,12 +651,28 @@ async def robot_ws(request: web.Request):
                     search["on"] = False   # maybe this model refuses Google Search + tools: retry without it
                     log(f"[{session_id}] retrying without Google Search")
                 await asyncio.sleep(2)
+                if connected:
+                    # Gemini closed an idle session: do NOT reconnect until the robot
+                    # really sends sound again (stops zombie sessions eating the quota)
+                    while state["alive"] and mic_q.empty():
+                        await asyncio.sleep(0.3)
 
-    tasks = [asyncio.create_task(sender()), asyncio.create_task(gemini_task())]
+    async def idle_watchdog():
+        # robot vanished without closing (Wi-Fi drop): free everything after 3 min of silence
+        while state["alive"]:
+            await asyncio.sleep(15)
+            if time.monotonic() - state["last_rx"] > 180:
+                log(f"[{session_id}] idle 180s, closing")
+                await ws.close()
+                return
+
+    tasks = [asyncio.create_task(sender()), asyncio.create_task(gemini_task()),
+             asyncio.create_task(idle_watchdog())]
 
     # ---- main loop: messages from the robot
     try:
         async for msg in ws:
+            state["last_rx"] = time.monotonic()
             if msg.type == WSMsgType.TEXT:
                 data = json.loads(msg.data)
                 t = data.get("type")
