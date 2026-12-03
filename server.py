@@ -338,7 +338,7 @@ async def send_to_phone(title, message):
             timeout = aiohttp.ClientTimeout(total=10)
             async with aiohttp.ClientSession(timeout=timeout) as http:
                 async with http.post(NTFY_SERVER, json=payload, headers=headers) as r:
-                    log(f"ntfy study note: status {r.status} (try {attempt + 1})")
+                    log(f"ntfy study note: status {r.status} (try {attempt + 1}, token={'yes' if tok else 'NO'})")
                     if r.status == 200:
                         return True
                     try:
