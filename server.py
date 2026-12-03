@@ -341,8 +341,14 @@ async def send_to_phone(title, message):
                     log(f"ntfy study note: status {r.status} (try {attempt + 1})")
                     if r.status == 200:
                         return True
+                    try:
+                        log("ntfy says:", (await r.text())[:300])
+                    except Exception:
+                        pass
                     if r.status != 429:
                         return False
+                    if attempt >= 1:
+                        return False   # blocked: stop quickly so the robot can answer
         except Exception as e:
             log(f"ntfy study note failed: {e}")
         await asyncio.sleep(2 + attempt * 2)
