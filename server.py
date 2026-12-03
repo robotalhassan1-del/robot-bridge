@@ -328,16 +328,25 @@ async def send_to_phone(title, message):
         "message": (message or "")[:3800],
         "tags": ["books"],
     }
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as http:
-            async with http.post(NTFY_SERVER, json=payload) as r:
-                ok = r.status == 200
-                log(f"ntfy study note: status {r.status}")
-                return ok
-    except Exception as e:
-        log(f"ntfy study note failed: {e}")
-        return False
+    headers = {}
+    tok = os.environ.get("NTFY_TOKEN", "").strip()
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+    # ntfy.sh limits shared server IPs (429): retry a few times with a pause
+    for attempt in range(4):
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as http:
+                async with http.post(NTFY_SERVER, json=payload, headers=headers) as r:
+                    log(f"ntfy study note: status {r.status} (try {attempt + 1})")
+                    if r.status == 200:
+                        return True
+                    if r.status != 429:
+                        return False
+        except Exception as e:
+            log(f"ntfy study note failed: {e}")
+        await asyncio.sleep(2 + attempt * 2)
+    return False
 
 
 
