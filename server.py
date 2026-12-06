@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import time
+import math
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -261,8 +262,35 @@ FAMILY_INFO = load_family_info()
 NIGERIA_TZ = timezone(timedelta(hours=1))   # Nigeria (WAT) has no daylight saving time
 
 
+HIJRI_MONTHS = ["Muharram", "Safar", "Rabi'ul Awwal", "Rabi'ul Thani", "Jumada al-Ula", "Jumada al-Thani",
+                "Rajab", "Sha'aban", "Ramadan", "Shawwal", "Dhul Qi'dah", "Dhul Hijjah"]
+
+
+def _hijri_to_jd(y, m, d):
+    return d + math.ceil(29.5 * (m - 1)) + (y - 1) * 354 + (3 + 11 * y) // 30 + 1948440 - 1
+
+
+def hijri_text(dt):
+    """Approximate Islamic (Hijri) date, tabular calendar: can differ by 1-2 days from moon sighting."""
+    y, m, d = dt.year, dt.month, dt.day
+    a = (14 - m) // 12
+    yy, mm = y + 4800 - a, m + 12 * a - 3
+    jd = d + (153 * mm + 2) // 5 + 365 * yy + yy // 4 - yy // 100 + yy // 400 - 32045
+    hy = (30 * (jd - 1948440) + 10646) // 10631
+    while _hijri_to_jd(hy + 1, 1, 1) <= jd:
+        hy += 1
+    while _hijri_to_jd(hy, 1, 1) > jd:
+        hy -= 1
+    hm = 1
+    while hm < 12 and _hijri_to_jd(hy, hm + 1, 1) <= jd:
+        hm += 1
+    hd = jd - _hijri_to_jd(hy, hm, 1) + 1
+    return f"{hd} {HIJRI_MONTHS[hm - 1]} {hy} AH (approximate Hijri date, may differ by a day or two depending on moon sighting)"
+
+
 def nigeria_time_text():
-    return datetime.now(NIGERIA_TZ).strftime("%A, %d %B %Y, %H:%M") + " (Nigeria time, WAT, UTC+1)"
+    now = datetime.now(NIGERIA_TZ)
+    return now.strftime("%A, %d %B %Y, %H:%M") + " (Nigeria time, WAT, UTC+1). Islamic date: " + hijri_text(now)
 
 
 SYSTEM_PROMPT += (
@@ -284,7 +312,8 @@ SYSTEM_PROMPT += (
     "SUNA: sunanka robot. Idan aka kira ka 'Kira' ko 'Hey Kira', ka amsa, domin wannan kalmar tada ka ce. "
     "Amma idan aka tambaye ka sunanka, ka ce 'Ni robot ne', kada ka ce sunanka Kira. "
     "LOKACI: kullum lokacin Najeriya kake amfani da shi (UTC+1), ba na wata kasa ba. Idan aka tambaye ka lokaci, ranar yau, "
-    "ko wane wata ne, ka yi amfani da kayan aikin get_time kafin ka amsa, kada ka kintata. "
+    "ko wane wata ne, ko ranar watan Musulunci (Hijri), ka yi amfani da kayan aikin get_time kafin ka amsa, kada ka kintata; "
+    "ranar Hijri a get_time kimantawa ce, ka fada cewa za ta iya bambanta da rana daya gwargwadon ganin wata. "
     "BINCIKE: idan aka ce ka je Google ka bincika, ko aka tambaye ka labari, kwanan wata ko abu da zai iya canzawa "
     "(JAMB, labarai, farashi, wasanni, yanayi), ka yi amfani da kayan aikin web_search kafin ka amsa, "
     "sannan ka fada sakamakon a takaice da Hausa. Kada ka ce ba ka da damar bincike. "
@@ -327,7 +356,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 from email.utils import parsedate_to_datetime
 
-_UA = {"User-Agent": "AlhassanTechRobot/1.0 (robot-bridge; contact via GitHub robotalhassan1-del)"}
+_UA = {"User-Agent": "AlhassanTechRobot/1.0 (https://github.com/robotalhassan1-del/robot-bridge; robotalhassan1@gmail.com) python-aiohttp"}
 
 
 async def _news(http, q):
