@@ -285,6 +285,9 @@ SYSTEM_PROMPT += (
     "Amma idan aka tambaye ka sunanka, ka ce 'Ni robot ne', kada ka ce sunanka Kira. "
     "LOKACI: kullum lokacin Najeriya kake amfani da shi (UTC+1), ba na wata kasa ba. Idan aka tambaye ka lokaci, ranar yau, "
     "ko wane wata ne, ka yi amfani da kayan aikin get_time kafin ka amsa, kada ka kintata. "
+    "BINCIKE: idan aka ce ka je Google ka bincika, ko aka tambaye ka labari, kwanan wata ko abu da zai iya canzawa "
+    "(JAMB, labarai, farashi, wasanni, yanayi), ka yi amfani da kayan aikin web_search kafin ka amsa, "
+    "sannan ka fada sakamakon a takaice da Hausa. Kada ka ce ba ka da damar bincike. "
     "HAUSA: ka yi magana da Hausa mai kyau, sulbi da dadin ji, kamar yadda ake yi a Arewacin Najeriya, cikin natsuwa, "
     "kana iya hada kalmomin Turanci idan hakan ya fi dadi. "
     "AL-QUR'ANI: idan aka ce ka karanta Al-Qur'ani, ka karanta shi. "
@@ -320,7 +323,48 @@ NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh")
 NTFY_STUDY_TOPIC = os.environ.get("NTFY_STUDY_TOPIC", "robot-karatu-48d8f7f3364fd324")
 
 
+_tg = {"chat": os.environ.get("TELEGRAM_CHAT_ID", "").strip()}
+
+
+async def send_telegram(title, message):
+    """Send a study note through a Telegram bot (token in env TELEGRAM_BOT_TOKEN)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        return None   # not configured
+    base = f"https://api.telegram.org/bot{token}"
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            if not _tg["chat"]:
+                # learn the chat id from the person's first message to the bot (/start)
+                async with http.get(base + "/getUpdates") as r:
+                    data = await r.json()
+                for u in reversed(data.get("result", [])):
+                    chat = (u.get("message") or {}).get("chat") or {}
+                    if chat.get("id"):
+                        _tg["chat"] = str(chat["id"])
+                        break
+                if not _tg["chat"]:
+                    log("telegram: no chat yet. Open your bot in Telegram and press Start")
+                    return False
+            text = ((title or "Karatu") + "\n\n" + (message or ""))[:4000]
+            async with http.post(base + "/sendMessage",
+                                 json={"chat_id": _tg["chat"], "text": text}) as r:
+                log(f"telegram status {r.status}")
+                return r.status == 200
+    except Exception as e:
+        log(f"telegram failed: {type(e).__name__}")   # never print the token
+        return False
+
+
 async def send_to_phone(title, message):
+    tg = await send_telegram(title, message)
+    if tg:
+        return True
+    return await send_ntfy(title, message)
+
+
+async def send_ntfy(title, message):
     """Send a study note to the phone through ntfy (JSON publish keeps Hausa letters intact)."""
     payload = {
         "topic": NTFY_STUDY_TOPIC,
@@ -511,6 +555,15 @@ async def robot_ws(request: web.Request):
                         "properties": {"title": {"type": "STRING", "description": "Short title, e.g. the topic"},
                                        "message": {"type": "STRING", "description": "The full note to send"}},
                         "required": ["title", "message"]}))
+        if os.environ.get("ENABLE_SEARCH", "1") != "0":
+            decls.append(types.FunctionDeclaration(
+                name="web_search",
+                description="Search Google for current or factual information (news, dates, exams like JAMB, prices, "
+                            "sports, weather, people). Use it whenever the user asks you to search/go to Google or asks "
+                            "something that may have changed recently. Give a short query.",
+                parameters={"type": "OBJECT",
+                            "properties": {"query": {"type": "STRING", "description": "What to search for"}},
+                            "required": ["query"]}))
         decls.append(types.FunctionDeclaration(
             name="end_conversation",
             description="End the conversation when the user says goodbye or wants to stop talking. "
@@ -522,7 +575,7 @@ async def robot_ws(request: web.Request):
             if with_search:
                 lst.append(types.Tool(google_search=types.GoogleSearch()))
             return lst or None
-        search = {"on": os.environ.get("ENABLE_SEARCH", "1") != "0"}
+        search = {"on": os.environ.get("BUILTIN_SEARCH", "0") == "1"}
 
         async def run_tool(fc):
             if fc.name == "end_conversation":
@@ -532,6 +585,20 @@ async def robot_ws(request: web.Request):
                 log(f"[{session_id}] user said goodbye")
                 return types.FunctionResponse(id=fc.id, name=fc.name,
                     response={"result": "ok. Now say a very short goodbye in the user's language."})
+            if fc.name == "web_search":
+                q = str((fc.args or {}).get("query", ""))[:300]
+                try:
+                    r = await asyncio.wait_for(client.aio.models.generate_content(
+                        model=os.environ.get("SEARCH_MODEL", "gemini-2.5-flash"),
+                        contents=q + "\n\nAnswer briefly and factually in 3-5 short sentences, with dates if relevant.",
+                        config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])), 20)
+                    txt = (r.text or "").strip()[:1500]
+                    log(f"[{session_id}] web_search: {q!r} -> {len(txt)} chars")
+                    return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": txt or "no result found"})
+                except Exception as e:
+                    log(f"[{session_id}] web_search failed: {type(e).__name__}: {str(e)[:200]}")
+                    return types.FunctionResponse(id=fc.id, name=fc.name,
+                        response={"error": "search failed, tell the user you could not search right now"})
             if fc.name == "get_time":
                 return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": nigeria_time_text()})
             if fc.name == "room_control":
