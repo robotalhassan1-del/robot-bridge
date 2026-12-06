@@ -587,18 +587,23 @@ async def robot_ws(request: web.Request):
                     response={"result": "ok. Now say a very short goodbye in the user's language."})
             if fc.name == "web_search":
                 q = str((fc.args or {}).get("query", ""))[:300]
-                try:
-                    r = await asyncio.wait_for(client.aio.models.generate_content(
-                        model=os.environ.get("SEARCH_MODEL", "gemini-2.5-flash"),
-                        contents=q + "\n\nAnswer briefly and factually in 3-5 short sentences, with dates if relevant.",
-                        config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])), 20)
-                    txt = (r.text or "").strip()[:1500]
-                    log(f"[{session_id}] web_search: {q!r} -> {len(txt)} chars")
-                    return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": txt or "no result found"})
-                except Exception as e:
-                    log(f"[{session_id}] web_search failed: {type(e).__name__}: {str(e)[:200]}")
-                    return types.FunctionResponse(id=fc.id, name=fc.name,
-                        response={"error": "search failed, tell the user you could not search right now"})
+                models = [m.strip() for m in os.environ.get(
+                    "SEARCH_MODEL", "gemini-3.5-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
+                last = ""
+                for m in models:
+                    try:
+                        r = await asyncio.wait_for(client.aio.models.generate_content(
+                            model=m,
+                            contents=q + "\n\nAnswer briefly and factually in 3-5 short sentences, with dates if relevant.",
+                            config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])), 20)
+                        txt = (r.text or "").strip()[:1500]
+                        log(f"[{session_id}] web_search ({m}): {q!r} -> {len(txt)} chars")
+                        return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": txt or "no result found"})
+                    except Exception as e:
+                        last = f"{type(e).__name__}"
+                        log(f"[{session_id}] web_search failed with {m}: {type(e).__name__}: {str(e)[:160]}")
+                return types.FunctionResponse(id=fc.id, name=fc.name,
+                    response={"error": "search failed (" + last + "), tell the user you could not search right now"})
             if fc.name == "get_time":
                 return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": nigeria_time_text()})
             if fc.name == "room_control":
