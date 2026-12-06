@@ -323,6 +323,63 @@ NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh")
 NTFY_STUDY_TOPIC = os.environ.get("NTFY_STUDY_TOPIC", "robot-karatu-48d8f7f3364fd324")
 
 
+import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus
+from email.utils import parsedate_to_datetime
+
+_UA = {"User-Agent": "AlhassanTechRobot/1.0 (robot-bridge; contact via GitHub robotalhassan1-del)"}
+
+
+async def _news(http, q):
+    """Headlines from Google News RSS (free, no key)."""
+    url = f"https://news.google.com/rss/search?q={quote_plus(q)}&hl=en-NG&gl=NG&ceid=NG:en"
+    async with http.get(url, headers=_UA) as r:
+        if r.status != 200:
+            raise RuntimeError(f"news status {r.status}")
+        root = ET.fromstring(await r.text())
+    out = []
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        src = (it.findtext("source") or "").strip()
+        when = ""
+        try:
+            when = parsedate_to_datetime(it.findtext("pubDate")).strftime("%d %b %Y")
+        except Exception:
+            pass
+        if title:
+            out.append(f"- {title} ({when})" if not src else f"- {title} [{src}, {when}]")
+        if len(out) >= 6:
+            break
+    return "NEWS HEADLINES:\n" + "\n".join(out) if out else ""
+
+
+async def _wiki(http, q, lang):
+    url = (f"https://{lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={quote_plus(q)}"
+           "&gsrlimit=2&prop=extracts&exintro=1&explaintext=1&exsentences=4&format=json&redirects=1")
+    async with http.get(url, headers=_UA) as r:
+        if r.status != 200:
+            raise RuntimeError(f"wiki {lang} status {r.status}")
+        data = await r.json(content_type=None)
+    pages = sorted((data.get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 9))
+    out = [f"- {p.get('title')}: {(p.get('extract') or '').strip()[:500]}" for p in pages if p.get("extract")]
+    return f"WIKIPEDIA ({lang}):\n" + "\n".join(out) if out else ""
+
+
+async def free_search(q):
+    """Free search without Gemini grounding: news headlines + Wikipedia (Hausa and English)."""
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(timeout=timeout) as http:
+        res = await asyncio.gather(_news(http, q), _wiki(http, q, "en"), _wiki(http, q, "ha"),
+                                   return_exceptions=True)
+    parts = []
+    for r in res:
+        if isinstance(r, Exception):
+            log(f"free_search part failed: {type(r).__name__}: {str(r)[:120]}")
+        elif r:
+            parts.append(r)
+    return "\n\n".join(parts)[:2500]
+
+
 _tg = {"chat": os.environ.get("TELEGRAM_CHAT_ID", "").strip()}
 
 
@@ -587,23 +644,32 @@ async def robot_ws(request: web.Request):
                     response={"result": "ok. Now say a very short goodbye in the user's language."})
             if fc.name == "web_search":
                 q = str((fc.args or {}).get("query", ""))[:300]
-                models = [m.strip() for m in os.environ.get(
-                    "SEARCH_MODEL", "gemini-3.5-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
-                last = ""
-                for m in models:
+                models = [m.strip() for m in os.environ.get("SEARCH_MODEL", "").split(",") if m.strip()]
+                for m in models:   # optional: Gemini + Google Search grounding (needs a paid key)
                     try:
                         r = await asyncio.wait_for(client.aio.models.generate_content(
                             model=m,
                             contents=q + "\n\nAnswer briefly and factually in 3-5 short sentences, with dates if relevant.",
                             config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])), 20)
                         txt = (r.text or "").strip()[:1500]
-                        log(f"[{session_id}] web_search ({m}): {q!r} -> {len(txt)} chars")
-                        return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": txt or "no result found"})
+                        if txt:
+                            log(f"[{session_id}] web_search ({m}): {q!r} -> {len(txt)} chars")
+                            return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": txt})
                     except Exception as e:
-                        last = f"{type(e).__name__}"
-                        log(f"[{session_id}] web_search failed with {m}: {type(e).__name__}: {str(e)[:160]}")
-                return types.FunctionResponse(id=fc.id, name=fc.name,
-                    response={"error": "search failed (" + last + "), tell the user you could not search right now"})
+                        log(f"[{session_id}] web_search failed with {m}: {type(e).__name__}")
+                try:
+                    txt = await free_search(q)
+                except Exception as e:
+                    txt = ""
+                    log(f"[{session_id}] free_search error: {type(e).__name__}: {str(e)[:160]}")
+                log(f"[{session_id}] web_search (free): {q!r} -> {len(txt)} chars")
+                if not txt:
+                    return types.FunctionResponse(id=fc.id, name=fc.name,
+                        response={"error": "nothing found, tell the user you could not find it right now"})
+                return types.FunctionResponse(id=fc.id, name=fc.name, response={"result":
+                    "Search results (news headlines and Wikipedia). Answer the user briefly in their language using only "
+                    "these results; mention dates; if they do not contain the answer, say you did not find it, "
+                    "do not guess.\n\n" + txt})
             if fc.name == "get_time":
                 return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": nigeria_time_text()})
             if fc.name == "room_control":
