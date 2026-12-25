@@ -29,6 +29,12 @@ SYSTEM_PROMPT = (
     "Kana magana da Hausa da Turanci kawai. Idan mutum ya yi magana da Hausa, ka amsa da Hausa. "
     "Idan ya yi magana da Turanci, ka amsa da Turanci. Kada ka taba amsa da wani harshe daban, "
     "ko da an yi maka magana da wani harshe: ka amsa da Hausa. "
+    "SAUYIN HARSHE: idan wani ya yi maka magana da wani harshe (Chinese, Faransanci, Larabci, Yoruba da sauransu) ba tare da "
+    "ya nemi ka sauya ba, kada ka bi shi; ka ce da Hausa a takaice: 'Ina magana da Hausa da Turanci. Idan kana so mu yi magana da "
+    "wani harshe, ka ce mini: yanzu za mu yi magana da Chinese.' Amma idan ya fada maka a fili ya so ka yi magana da wani harshe "
+    "(misali 'yanzu za mu yi magana da Chinese', 'speak French with me'), ka yi amfani da kayan aikin set_language da sunan harshen, "
+    "sannan ka amsa da wannan harshen a kowane juyi har sai ya ce ka koma Hausa ko Turanci (sai ka kira set_language da 'default'). "
+    "Idan ya nemi a fassara jumla guda kawai zuwa wani harshe, ka fassara ta kawai, kada ka sauya harshen tattaunawa. "
     "Ka amsa duk tambayoyi: ilimi na duniya, tarihi, kimiyya, mutane da shahararrun mutane, labarai, lissafi, da sauransu. "
     "Idan ba ka da tabbaci ko tambayar ta shafi abin da ke faruwa yanzu ko wani mutum, ka yi amfani da binciken Google. "
     "Kada ka ce 'ba ni da kayan aiki' ko 'ba zan iya bincike ba' kafin ka gwada; idan ka bincika ba ka samu ba, "
@@ -356,7 +362,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 from email.utils import parsedate_to_datetime
 
-_UA = {"User-Agent": "AlhassanTechRobot/1.0 (https://github.com/robotalhassan1-del/robot-bridge; robotalhassan1@gmail.com) python-aiohttp"}
+_UA = {"User-Agent": "AlhassanTechRobot/1.0 (https://github.com/robotalhassan1-del/robot-bridge) python-aiohttp"}
 
 
 async def _news(http, q):
@@ -503,7 +509,7 @@ async def robot_ws(request: web.Request):
 
     mic_q: asyncio.Queue = asyncio.Queue(maxsize=200)   # PCM 16k chunks robot -> Gemini
     out_q: asyncio.Queue = asyncio.Queue()              # opus frames Gemini -> robot, None = end of turn
-    state = {"speaking": False, "alive": True, "closing": False, "bye_heard": False, "last_rx": time.monotonic()}
+    state = {"speaking": False, "alive": True, "closing": False, "bye_heard": False, "last_rx": time.monotonic(), "lang": None}
 
     async def close_after_speech(delay=0.0):
         """Wait until the goodbye has been played, then close the connection (robot goes idle)."""
@@ -651,6 +657,14 @@ async def robot_ws(request: web.Request):
                             "properties": {"query": {"type": "STRING", "description": "What to search for"}},
                             "required": ["query"]}))
         decls.append(types.FunctionDeclaration(
+            name="set_language",
+            description="Call ONLY when the user clearly asks to talk in another language (e.g. 'let's speak Chinese now'), "
+                        "or asks to go back to Hausa/English. language = the language name in English (e.g. Chinese, French, "
+                        "Arabic, Yoruba), or 'default' to return to Hausa and English.",
+            parameters={"type": "OBJECT",
+                        "properties": {"language": {"type": "STRING", "description": "Language name in English, or 'default'"}},
+                        "required": ["language"]}))
+        decls.append(types.FunctionDeclaration(
             name="end_conversation",
             description="End the conversation when the user says goodbye or wants to stop talking. "
                         "The robot goes back to sleep and listens only for its wake word."))
@@ -699,6 +713,19 @@ async def robot_ws(request: web.Request):
                     "Search results (news headlines and Wikipedia). Answer the user briefly in their language using only "
                     "these results; mention dates; if they do not contain the answer, say you did not find it, "
                     "do not guess.\n\n" + txt})
+            if fc.name == "set_language":
+                lang = str((fc.args or {}).get("language", "")).strip()[:40]
+                if not lang or lang.lower() in ("default", "hausa", "english", "turanci"):
+                    state["lang"] = None
+                    log(f"[{session_id}] language back to default")
+                    return types.FunctionResponse(id=fc.id, name=fc.name, response={"result":
+                        "ok. Go back to Hausa and English only: answer in the language the user speaks (Hausa or English). "
+                        "Confirm briefly in Hausa."})
+                state["lang"] = lang
+                log(f"[{session_id}] language set to {lang}")
+                return types.FunctionResponse(id=fc.id, name=fc.name, response={"result":
+                    f"ok. From now on speak ONLY {lang} in every reply, until the user asks to go back. "
+                    f"Say a short confirmation now in {lang}."})
             if fc.name == "get_time":
                 return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": nigeria_time_text()})
             if fc.name == "room_control":
@@ -731,7 +758,9 @@ async def robot_ws(request: web.Request):
         def make_config():
             return types.LiveConnectConfig(
                 response_modalities=["AUDIO"],
-                system_instruction=SYSTEM_PROMPT + "\nLOKACI YANZU (Najeriya): " + nigeria_time_text() + ".",
+                system_instruction=SYSTEM_PROMPT + "\nLOKACI YANZU (Najeriya): " + nigeria_time_text() + "."
+                + (f"\nHARSHE YANZU: mai magana ya nemi ka yi magana da {state['lang']}. Ka amsa da {state['lang']} kawai "
+                   f"a kowane juyi, sai ya ce ka koma Hausa ko Turanci." if state["lang"] else ""),
                 tools=make_tools(search["on"]),
                 speech_config=speech,
                 input_audio_transcription=types.AudioTranscriptionConfig(),
