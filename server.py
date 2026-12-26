@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import time
+import re
 import math
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,9 @@ SYSTEM_PROMPT = (
     "Kana magana da Hausa da Turanci kawai. Idan mutum ya yi magana da Hausa, ka amsa da Hausa. "
     "Idan ya yi magana da Turanci, ka amsa da Turanci. Kada ka taba amsa da wani harshe daban, "
     "ko da an yi maka magana da wani harshe: ka amsa da Hausa. "
+    "DARASIN TELEGRAM: Alhassan zai iya tura maka hoton shafin littafi ko rubutu ta Telegram. Idan aka ce ka karanta ko ka koyar da "
+    "shafin da aka tura, ka yi amfani da kayan aikin get_lesson, sannan ka koyar a hankali kamar yadda sakamakon ya umarta. "
+    "Idan aka ce a share darasin, ka yi amfani da clear_lesson. "
     "SAUYIN HARSHE: idan wani ya yi maka magana da wani harshe (Chinese, Faransanci, Larabci, Yoruba da sauransu) ba tare da "
     "ya nemi ka sauya ba, kada ka bi shi; ka ce da Hausa a takaice: 'Ina magana da Hausa da Turanci. Idan kana so mu yi magana da "
     "wani harshe, ka ce mini: yanzu za mu yi magana da Chinese.' Amma idan ya fada maka a fili ya so ka yi magana da wani harshe "
@@ -426,37 +430,190 @@ async def free_search(q):
 
 
 _tg = {"chat": os.environ.get("TELEGRAM_CHAT_ID", "").strip()}
+LESSON = {"pages": [], "t": 0.0}          # pages the owner sent through Telegram (kept in memory)
+LESSON_MAX_CHARS = 12000
+VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-3.5-flash-lite")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://robot-bridge.onrender.com").rstrip("/")
+
+
+def _tg_token():
+    return os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+
+
+def _tg_secret():
+    # secret header Telegram must send with every update (derived from the token, nothing new to configure)
+    import hashlib
+    return hashlib.sha256(("hook:" + _tg_token()).encode()).hexdigest()[:40]
+
+
+async def tg_api(method, payload=None, timeout=15):
+    token = _tg_token()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as http:
+        async with http.post(f"https://api.telegram.org/bot{token}/{method}", json=payload or {}) as r:
+            return r.status, await r.json(content_type=None)
+
+
+async def tg_say(chat, text):
+    try:
+        st, _ = await tg_api("sendMessage", {"chat_id": chat, "text": text[:4000]})
+        return st == 200
+    except Exception as e:
+        log(f"telegram send failed: {type(e).__name__}")
+        return False
 
 
 async def send_telegram(title, message):
     """Send a study note through a Telegram bot (token in env TELEGRAM_BOT_TOKEN)."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    if not token:
+    if not _tg_token():
         return None   # not configured
-    base = f"https://api.telegram.org/bot{token}"
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as http:
-            if not _tg["chat"]:
-                # learn the chat id from the person's first message to the bot (/start)
-                async with http.get(base + "/getUpdates") as r:
-                    data = await r.json()
-                for u in reversed(data.get("result", [])):
-                    chat = (u.get("message") or {}).get("chat") or {}
-                    if chat.get("id"):
-                        _tg["chat"] = str(chat["id"])
-                        break
-                if not _tg["chat"]:
-                    log("telegram: no chat yet. Open your bot in Telegram and press Start")
-                    return False
-            text = ((title or "Karatu") + "\n\n" + (message or ""))[:4000]
-            async with http.post(base + "/sendMessage",
-                                 json={"chat_id": _tg["chat"], "text": text}) as r:
-                log(f"telegram status {r.status}")
-                return r.status == 200
-    except Exception as e:
-        log(f"telegram failed: {type(e).__name__}")   # never print the token
+    if not _tg["chat"]:
+        log("telegram: chat unknown. Send any message (e.g. 'sannu') to your bot first")
         return False
+    ok = await tg_say(_tg["chat"], (title or "Karatu") + "\n\n" + (message or ""))
+    log(f"telegram status {'200' if ok else 'failed'}")
+    return ok
+
+
+_genai_client = {}
+
+
+def get_client():
+    if "c" not in _genai_client:
+        from google import genai
+        from google.genai import types
+        _genai_client["c"] = genai.Client(
+            api_key=load_key(),
+            http_options=types.HttpOptions(api_version=os.environ.get("GEMINI_API_VERSION", "v1beta")))
+    return _genai_client["c"]
+
+
+async def read_page_image(data, mime):
+    """Ask Gemini to read the text of a photographed book page. Returns (title, text)."""
+    from google.genai import types
+    prompt = ("This is a photo of a page from a school book or notes. Transcribe ALL the text on the page exactly as written, "
+              "in its own language (Hausa, English or Arabic), keeping the order. Do not translate, summarise or add anything. "
+              "If a word is unclear write [?]. On the very last line write 'TITLE: ' followed by a short title (max 8 words). "
+              "If the photo has no readable text, answer only: UNREADABLE")
+    r = await asyncio.wait_for(get_client().aio.models.generate_content(
+        model=VISION_MODEL,
+        contents=[types.Part.from_bytes(data=data, mime_type=mime), prompt]), 60)
+    txt = (r.text or "").strip()
+    if not txt or txt.upper().startswith("UNREADABLE"):
+        return "", ""
+    title = ""
+    m = re.search(r"^\s*TITLE:\s*(.+)$", txt, re.M | re.I)
+    if m:
+        title = m.group(1).strip()[:80]
+        txt = txt[:m.start()].strip()
+    return title or txt[:50].replace("\n", " "), txt
+
+
+def add_lesson_page(title, text):
+    LESSON["pages"].append({"title": title, "text": text})
+    while sum(len(p["text"]) for p in LESSON["pages"]) > LESSON_MAX_CHARS and len(LESSON["pages"]) > 1:
+        LESSON["pages"].pop(0)
+    LESSON["t"] = time.time()
+
+
+async def handle_tg_message(msg):
+    chat = str((msg.get("chat") or {}).get("id", ""))
+    if not chat:
+        return
+    if not _tg["chat"]:
+        _tg["chat"] = chat   # first person who writes to the bot becomes the owner until restart
+        log(f"telegram: owner chat id = {chat}  (add TELEGRAM_CHAT_ID={chat} in Render to make it permanent)")
+    if chat != _tg["chat"]:
+        log("telegram: message from an unknown chat ignored")
+        return
+    text = (msg.get("text") or "").strip()
+    caption = (msg.get("caption") or "").strip()
+    if text.startswith("/start"):
+        await tg_say(chat, "Barka da zuwa. Ka tura mini hoton shafin littafi ko rubutu, robot zai koyar da kai. "
+                           "/darasi = ka ga abin da aka tura, /share = ka share shi.")
+        return
+    if text.startswith("/share") or text.startswith("/clear"):
+        LESSON["pages"].clear()
+        await tg_say(chat, "An share darasin.")
+        return
+    if text.startswith("/darasi") or text.startswith("/lesson"):
+        if not LESSON["pages"]:
+            await tg_say(chat, "Babu darasi a yanzu. Ka tura hoto ko rubutu.")
+        else:
+            await tg_say(chat, "Shafuka %d:\n" % len(LESSON["pages"]) + "\n".join(
+                f"{n}. {p['title']}" for n, p in enumerate(LESSON["pages"], 1)))
+        return
+    file_id, mime = None, "image/jpeg"
+    if msg.get("photo"):
+        file_id = msg["photo"][-1]["file_id"]
+    elif (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
+        file_id, mime = msg["document"]["file_id"], msg["document"]["mime_type"]
+    if file_id:
+        await tg_say(chat, "Ina karanta shafin...")
+        try:
+            st, info = await tg_api("getFile", {"file_id": file_id})
+            path = (info.get("result") or {}).get("file_path")
+            if st != 200 or not path:
+                raise RuntimeError("getFile failed")
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
+                async with http.get(f"https://api.telegram.org/file/bot{_tg_token()}/{path}") as r:
+                    data = await r.read()
+            title, body = await read_page_image(data, mime)
+        except Exception as e:
+            log(f"lesson photo failed: {type(e).__name__}: {str(e)[:150]}")
+            await tg_say(chat, "Ban iya karanta hoton ba yanzu. Ka sake gwadawa, ko ka tura rubutun.")
+            return
+        if not body:
+            await tg_say(chat, "Ban iya karanta rubutu a hoton ba. Ka sake dauka a wuri mai haske, shafi a miqe.")
+            return
+        if caption:
+            title = caption[:80]
+    elif text:
+        body = text
+        title = text[:50].replace("\n", " ")
+    else:
+        return
+    add_lesson_page(title, body)
+    log(f"lesson page added: {title!r} ({len(body)} chars, {len(LESSON['pages'])} pages)")
+    await tg_say(chat, f"An karbi shafi na {len(LESSON['pages'])}: {title}\n\n{body[:350]}{'...' if len(body) > 350 else ''}\n\n"
+                       "Idan karatun bai yi daidai ba, ka sake tura hoton. Sai ka ce wa robot: 'mu karanta shafin da na tura'.")
+
+
+async def telegram_hook(request: web.Request):
+    if not _tg_token() or request.headers.get("X-Telegram-Bot-Api-Secret-Token") != _tg_secret():
+        return web.Response(status=403)
+    try:
+        upd = await request.json()
+    except Exception:
+        return web.Response(status=400)
+    msg = upd.get("message")
+    if msg:
+        bg = asyncio.create_task(handle_tg_message(msg))
+        _hook_tasks.add(bg)
+        bg.add_done_callback(_hook_tasks.discard)
+    return web.Response(text="ok")   # answer fast: Telegram retries slow replies
+
+
+_hook_tasks = set()
+
+
+async def telegram_setup(app):
+    if not _tg_token():
+        return
+
+    async def go():
+        for attempt in range(5):
+            try:
+                st, data = await tg_api("setWebhook", {
+                    "url": PUBLIC_URL + "/telegram/hook", "secret_token": _tg_secret(),
+                    "allowed_updates": ["message"], "drop_pending_updates": False})
+                log(f"telegram webhook: {st} {data.get('description', '')}")
+                if st == 200:
+                    return
+            except Exception as e:
+                log(f"telegram webhook error: {type(e).__name__}")
+            await asyncio.sleep(5 * (attempt + 1))
+
+    app["tg_setup"] = asyncio.create_task(go())
 
 
 async def send_to_phone(title, message):
@@ -667,6 +824,13 @@ async def robot_ws(request: web.Request):
                             "properties": {"query": {"type": "STRING", "description": "What to search for"}},
                             "required": ["query"]}))
         decls.append(types.FunctionDeclaration(
+            name="get_lesson",
+            description="Get the book page(s) or notes that the owner sent to the robot through Telegram. Call it when the user "
+                        "says 'mu karanta shafin da na tura', 'darasin da na tura', 'read the page I sent', or wants to study what was sent."))
+        decls.append(types.FunctionDeclaration(
+            name="clear_lesson",
+            description="Delete the book pages the owner sent, when the user asks to clear/finish the lesson."))
+        decls.append(types.FunctionDeclaration(
             name="set_language",
             description="Call ONLY when the user clearly asks to talk in another language (e.g. 'let's speak Chinese now'), "
                         "or asks to go back to Hausa/English. language = the language name in English (e.g. Chinese, French, "
@@ -723,6 +887,22 @@ async def robot_ws(request: web.Request):
                     "Search results (news headlines and Wikipedia). Answer the user briefly in their language using only "
                     "these results; mention dates; if they do not contain the answer, say you did not find it, "
                     "do not guess.\n\n" + txt})
+            if fc.name == "get_lesson":
+                if not LESSON["pages"]:
+                    return types.FunctionResponse(id=fc.id, name=fc.name, response={"result":
+                        "No page has been sent yet. Tell the user (in Hausa) to send a photo of the page or the text "
+                        "to the robot's Telegram bot first."})
+                body = "\n\n".join(f"[Page {n}: {p['title']}]\n{p['text']}" for n, p in enumerate(LESSON["pages"], 1))
+                log(f"[{session_id}] lesson read: {len(LESSON['pages'])} pages, {len(body)} chars")
+                return types.FunctionResponse(id=fc.id, name=fc.name, response={"result":
+                    "TEACHING TEXT sent by the student. Teach it step by step in simple spoken Hausa: say what the page is about, "
+                    "then explain a small part at a time (a few sentences), explaining difficult words, and ask if they understood "
+                    "before going on. Use ONLY this text, do not invent facts that are not in it; if a word is marked [?] say it was "
+                    "unclear. When you reach the end, offer a short quiz and ASK the student if they want it; only quiz if they agree.\n\n"
+                    + body})
+            if fc.name == "clear_lesson":
+                LESSON["pages"].clear()
+                return types.FunctionResponse(id=fc.id, name=fc.name, response={"result": "lesson cleared"})
             if fc.name == "set_language":
                 lang = str((fc.args or {}).get("language", "")).strip()[:40]
                 if not lang or lang.lower() in ("default", "hausa", "english", "turanci"):
@@ -968,6 +1148,8 @@ def main():
     app.router.add_get("/health", health)
     app.router.add_get("/room/state", room_poll)
     app.router.add_get("/room/set", room_set_http)
+    app.router.add_post("/telegram/hook", telegram_hook)
+    app.on_startup.append(telegram_setup)
     app.router.add_get("/", health)
     print("=" * 60)
     cs_name = os.environ.get("CODESPACE_NAME")
