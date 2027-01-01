@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import time
+import sys
 import re
 import math
 import uuid
@@ -427,6 +428,46 @@ async def free_search(q):
         elif r:
             parts.append(r)
     return "\n\n".join(parts)[:2500]
+
+
+import array
+import math as _math
+
+SPK_GAIN = float(os.environ.get("SPK_GAIN", "1.8"))          # 1.0 = no boost
+SPK_KNEE = float(os.environ.get("SPK_KNEE", "0.45"))         # where the soft limiter starts (fraction of full scale)
+
+
+def _build_boost_lut():
+    """Louder voice without harsh clipping: multiply by SPK_GAIN, then squeeze the peaks smoothly (tanh knee)."""
+    knee = 32767 * max(0.2, min(0.95, SPK_KNEE))
+    room = 32767 - knee
+    lut = array.array("h", bytes(65536 * 2))
+    for x in range(-32768, 32768):
+        y = x * SPK_GAIN
+        ay = abs(y)
+        if ay > knee:
+            ay = knee + room * _math.tanh((ay - knee) / room)
+        y = _math.copysign(ay, y)
+        lut[x + 32768] = int(max(-32768, min(32767, round(y))))
+    return lut
+
+
+_BOOST_LUT = _build_boost_lut() if SPK_GAIN != 1.0 else None
+
+
+def boost(pcm):
+    """pcm: bytes of signed 16-bit little-endian mono. Returns the louder bytes (same length)."""
+    if _BOOST_LUT is None or not pcm:
+        return pcm
+    a = array.array("h")
+    a.frombytes(pcm[:len(pcm) - (len(pcm) % 2)])
+    if sys.byteorder == "big":
+        a.byteswap()
+    lut = _BOOST_LUT
+    out = array.array("h", [lut[x + 32768] for x in a])
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes() + pcm[len(pcm) - (len(pcm) % 2):]
 
 
 _tg = {"chat": os.environ.get("TELEGRAM_CHAT_ID", "").strip()}
@@ -1012,12 +1053,12 @@ async def robot_ws(request: web.Request):
                                             buf += part.inline_data.data
                                             while len(buf) >= codec.SPK_BYTES:
                                                 chunk, buf = buf[:codec.SPK_BYTES], buf[codec.SPK_BYTES:]
-                                                for pkt in pc.encode(chunk):
+                                                for pkt in pc.encode(boost(chunk)):
                                                     await out_q.put(pkt)
                                 if sc.turn_complete:
                                     if buf:
                                         buf += b"\x00" * (codec.SPK_BYTES - len(buf))
-                                        for pkt in pc.encode(buf):
+                                        for pkt in pc.encode(boost(buf)):
                                             await out_q.put(pkt)
                                         buf = b""
                                     await out_q.put(None)
